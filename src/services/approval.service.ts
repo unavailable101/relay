@@ -10,6 +10,8 @@ export interface ApprovalRequest {
   sessionId: string;
   command: string;
   reason?: string;
+  cwd?: string;
+  mode?: "simulation" | "codex";
 }
 
 export interface PendingApproval extends ApprovalRequest {

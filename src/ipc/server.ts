@@ -90,6 +90,28 @@ function isApprovalRequest(
         typeof data.reason === "string" &&
         data.reason.length <= 1000
       )
+    ) &&
+
+    (
+      data.cwd === undefined ||
+      (
+        typeof data.cwd === "string" &&
+        data.cwd.length <= 1000
+      )
+    ) &&
+
+    (
+      data.mode === undefined ||
+      data.mode === "simulation" ||
+      data.mode === "codex"
+    ) &&
+
+    (
+      data.mode !== "codex" ||
+      (
+        typeof data.cwd === "string" &&
+        data.cwd.startsWith("/")
+      )
     )
   );
 }
@@ -150,7 +172,11 @@ async function processRequest(
     const embed = new EmbedBuilder()
       .setTitle(outcome.title)
       .setColor(outcome.color)
-      .setDescription("Simulated IPC decision.")
+      .setDescription(
+        request.mode === "codex"
+          ? "Decision returned through Relay's approval bridge."
+          : "Simulated IPC decision."
+      )
       .addFields(
         {
           name: "Project",

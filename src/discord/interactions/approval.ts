@@ -89,6 +89,8 @@ export async function sendApprovalMessage(
   client: Client,
   request: PendingApproval
 ) {
+  const isRealRequest = request.mode === "codex";
+
   const channel = await client.channels.fetch(
     env.codexApprovalChannelId
   );
@@ -108,9 +110,15 @@ export async function sendApprovalMessage(
 
   const embed = new EmbedBuilder()
     .setColor(0xf59e0b)
-    .setTitle("⚠️ Relay simulated approval")
+    .setTitle(
+      isRealRequest
+        ? "⚠️ Codex approval required"
+        : "⚠️ Relay simulated approval"
+    )
     .setDescription(
-      "IPC test only. No Linux command will execute."
+      isRealRequest
+        ? "Review the requested action before deciding."
+        : "IPC test only. No Linux command will execute."
     )
     .addFields(
       {
@@ -143,6 +151,14 @@ export async function sendApprovalMessage(
     })
     .setTimestamp();
 
+  // Display the working directory when available.
+  if (request.cwd) {
+    embed.addFields({
+      name: "Working directory",
+      value: request.cwd,
+    });
+  }
+
   const buttons =
     new ActionRowBuilder<ButtonBuilder>().addComponents(
       new ButtonBuilder()
@@ -171,7 +187,24 @@ export async function sendApprovalMessage(
     },
   });
 
-  approvalService.bindMessage(request.id, message.id);
+  const bound = approvalService.bindMessage(
+    request.id,
+    message.id
+  );
+
+  // The request may have expired or been cancelled
+  // while Discord was delivering the message.
+  if (!bound) {
+    await message.edit({
+      components: [],
+    }).catch(() => {
+      console.error(
+        "[Relay] Failed to remove inactive approval buttons."
+      );
+    });
+
+    throw new Error("Approval request is no longer pending.");
+  }
 
   return message;
 }
@@ -222,6 +255,10 @@ export async function handlePendingApproval(
     return;
   }
 
+  // Acknowledge the Discord interaction before
+  // resolving the pending approval request.
+  await interaction.deferUpdate();
+
   const accepted = approvalService.decide(
     requestId,
     decision,
@@ -229,7 +266,7 @@ export async function handlePendingApproval(
   );
 
   if (!accepted) {
-    await interaction.reply({
+    await interaction.followUp({
       content:
         "This request has expired, is invalid, or has already been resolved.",
       flags: MessageFlags.Ephemeral,
@@ -237,6 +274,4 @@ export async function handlePendingApproval(
 
     return;
   }
-
-  await interaction.deferUpdate();
 }
