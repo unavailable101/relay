@@ -1,9 +1,28 @@
+# Dependencies
 node_modules/
-dist/
 
+# Build output
+dist/
+coverage/
+*.tsbuildinfo
+
+# Private environment configuration
 .env
 .env.*
 !.env.example
 
+# Runtime files
+run/
 *.log
-coverage/
+*.log.*
+
+# Machine-specific systemd configuration
+systemd/
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Editor temporary files
+*.swp
+*.swo
