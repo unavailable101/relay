@@ -1,19 +1,11 @@
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
-import { join } from "node:path";
 
 import type {
   ApprovalRequest,
   ApprovalDecision,
 } from "../services/approval.service.js";
 
-const socketPath = join(
-  homedir(),
-  ".discord",
-  "relay",
-  "run",
-  "approval.sock"
-);
+import { socketPath } from "./runtime.js";
 
 export function requestApproval(
   request: ApprovalRequest
@@ -24,7 +16,19 @@ export function requestApproval(
     let settled = false;
     let buffer = "";
 
-    const timer = setTimeout(() => {
+    const connectionTimer = setTimeout(() => {
+      console.error(
+        "[IPC Client] Connection timed out."
+      );
+
+      finish("local");
+    }, 3000);
+
+    const requestTimer = setTimeout(() => {
+      console.error(
+        "[IPC Client] Approval request timed out."
+      );
+
       finish("local");
     }, 310_000);
 
@@ -37,7 +41,9 @@ export function requestApproval(
 
       settled = true;
 
-      clearTimeout(timer);
+      clearTimeout(connectionTimer);
+      clearTimeout(requestTimer);
+
       socket.destroy();
 
       resolve(decision);
@@ -46,6 +52,8 @@ export function requestApproval(
     socket.setEncoding("utf8");
 
     socket.once("connect", () => {
+      clearTimeout(connectionTimer);
+
       socket.write(
         JSON.stringify(request) + "\n"
       );
@@ -55,6 +63,10 @@ export function requestApproval(
       buffer += chunk;
 
       if (Buffer.byteLength(buffer) > 4096) {
+        console.error(
+          "[IPC Client] Response exceeds size limit."
+        );
+
         finish("local");
         return;
       }
@@ -65,10 +77,24 @@ export function requestApproval(
         return;
       }
 
+      if (buffer.slice(newline + 1).trim()) {
+        finish("local");
+        return;
+      }
+
       try {
-        const result = JSON.parse(
+        const result: unknown = JSON.parse(
           buffer.slice(0, newline)
         );
+
+        if (
+          typeof result !== "object" ||
+          result === null ||
+          !("decision" in result)
+        ) {
+          finish("local");
+          return;
+        }
 
         if (
           result.decision === "allow" ||
@@ -76,19 +102,38 @@ export function requestApproval(
           result.decision === "local"
         ) {
           finish(result.decision);
-        } else {
-          finish("local");
+          return;
         }
+
+        finish("local");
       } catch {
+        console.error(
+          "[IPC Client] Invalid response."
+        );
+
         finish("local");
       }
     });
 
-    socket.once("error", () => {
+    socket.once("error", (error) => {
+      const code = (
+        error as NodeJS.ErrnoException
+      ).code;
+
+      console.error(
+        `[IPC Client] Connection failed: ${code ?? "UNKNOWN"}`
+      );
+
       finish("local");
     });
 
     socket.once("close", () => {
+      if (!settled) {
+        console.error(
+          "[IPC Client] Connection closed before decision."
+        );
+      }
+
       finish("local");
     });
   });
