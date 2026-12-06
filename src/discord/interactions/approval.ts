@@ -15,6 +15,14 @@ import {
   type PendingApproval,
 } from "../../services/approval.service.js";
 
+import {
+  isSafeDisplayText,
+  isRemoteCommandEligible,
+  isRemoteDirectoryEligible,
+  isValidSessionId,
+  formatApprovalCode,
+} from "../../security/approval-policy.js";
+
 export async function handleApprovalTest(
   interaction: ButtonInteraction
 ): Promise<void> {
@@ -91,6 +99,39 @@ export async function sendApprovalMessage(
 ) {
   const isRealRequest = request.mode === "codex";
 
+  // Validate the display content before sending it.
+  if (
+    !isSafeDisplayText(request.command, 1000) ||
+    !isSafeDisplayText(request.project, 256) ||
+    !isValidSessionId(request.sessionId)
+  ) {
+    throw new Error(
+      "Unsafe approval request content."
+    );
+  }
+
+  if (
+    request.cwd !== undefined &&
+    !isSafeDisplayText(request.cwd, 1000)
+  ) {
+    throw new Error(
+      "Unsafe approval working directory."
+    );
+  }
+
+  // Revalidate real requests at the server boundary.
+  if (
+    isRealRequest &&
+    (
+      !isRemoteCommandEligible(request.command) ||
+      !isRemoteDirectoryEligible(request.cwd)
+    )
+  ) {
+    throw new Error(
+      "Request requires local approval."
+    );
+  }
+
   const channel = await client.channels.fetch(
     env.codexApprovalChannelId
   );
@@ -101,11 +142,15 @@ export async function sendApprovalMessage(
     !("guildId" in channel) ||
     channel.guildId !== env.guildId
   ) {
-    throw new Error("Invalid approval channel.");
+    throw new Error(
+      "Invalid approval channel."
+    );
   }
 
   if (!approvalService.get(request.id)) {
-    throw new Error("Approval request is no longer pending.");
+    throw new Error(
+      "Approval request is no longer pending."
+    );
   }
 
   const embed = new EmbedBuilder()
@@ -117,13 +162,13 @@ export async function sendApprovalMessage(
     )
     .setDescription(
       isRealRequest
-        ? "Review the requested action before deciding."
+        ? "Review the complete command before approving. Approval applies only to this request."
         : "IPC test only. No Linux command will execute."
     )
     .addFields(
       {
         name: "Project",
-        value: request.project,
+        value: formatApprovalCode(request.project),
         inline: true,
       },
       {
@@ -133,11 +178,24 @@ export async function sendApprovalMessage(
       },
       {
         name: "Requested command",
-        value: request.command,
-      },
+        value: formatApprovalCode(request.command),
+      }
+    );
+
+  if (request.cwd) {
+    embed.addFields({
+      name: "Working directory",
+      value: formatApprovalCode(request.cwd),
+    });
+  }
+
+  embed
+    .addFields(
       {
         name: "Reason",
-        value: request.reason || "Not provided",
+        value: isRealRequest
+          ? "Codex requested permission to execute this command."
+          : "Simulated IPC approval request.",
       },
       {
         name: "Expires",
@@ -150,14 +208,6 @@ export async function sendApprovalMessage(
       text: `Relay • ${request.id}`,
     })
     .setTimestamp();
-
-  // Display the working directory when available.
-  if (request.cwd) {
-    embed.addFields({
-      name: "Working directory",
-      value: request.cwd,
-    });
-  }
 
   const buttons =
     new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -192,18 +242,27 @@ export async function sendApprovalMessage(
     message.id
   );
 
-  // The request may have expired or been cancelled
-  // while Discord was delivering the message.
   if (!bound) {
+    const expiredEmbed = EmbedBuilder
+      .from(embed)
+      .setColor(0x64748b)
+      .setTitle("⚠️ Approval no longer available")
+      .setDescription(
+        "This request expired or was cancelled. Review your local Codex session."
+      );
+
     await message.edit({
+      embeds: [expiredEmbed],
       components: [],
     }).catch(() => {
       console.error(
-        "[Relay] Failed to remove inactive approval buttons."
+        "[Relay] Failed to update inactive approval."
       );
     });
 
-    throw new Error("Approval request is no longer pending.");
+    throw new Error(
+      "Approval request is no longer pending."
+    );
   }
 
   return message;
@@ -242,6 +301,18 @@ export async function handlePendingApproval(
 
   const [, requestId, decision] = parts;
 
+  const validRequestId =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  if (!validRequestId.test(requestId)) {
+    await interaction.reply({
+      content: "Invalid request identifier.",
+      flags: MessageFlags.Ephemeral,
+    });
+
+    return;
+  }
+
   if (
     decision !== "allow" &&
     decision !== "deny" &&
@@ -255,10 +326,20 @@ export async function handlePendingApproval(
     return;
   }
 
-  // Acknowledge the Discord interaction before
-  // resolving the pending approval request.
+  if (!approvalService.get(requestId)) {
+    await interaction.reply({
+      content:
+        "This request has expired or has already been resolved.",
+      flags: MessageFlags.Ephemeral,
+    });
+
+    return;
+  }
+
   await interaction.deferUpdate();
 
+  // Revalidate the request after the asynchronous
+  // acknowledgement. It may have expired meanwhile.
   const accepted = approvalService.decide(
     requestId,
     decision,
@@ -271,7 +352,5 @@ export async function handlePendingApproval(
         "This request has expired, is invalid, or has already been resolved.",
       flags: MessageFlags.Ephemeral,
     });
-
-    return;
   }
 }

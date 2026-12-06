@@ -1,4 +1,4 @@
-import { basename, isAbsolute } from "node:path";
+import { basename } from "node:path";
 import { hostname } from "node:os";
 import { EmbedBuilder } from "discord.js";
 
@@ -16,6 +16,12 @@ import type {
   ApprovalDecision,
 } from "../../services/approval.service.js";
 
+import {
+  isRemoteCommandEligible,
+  isRemoteDirectoryEligible,
+  isValidSessionId,
+} from "../../security/approval-policy.js";
+
 export interface CodexApprovalEvent {
   hook_event_name: string;
   session_id?: string;
@@ -32,9 +38,10 @@ export async function handleCodexApproval(
     return;
   }
 
-  const project = event.cwd
-    ? basename(event.cwd).slice(0, 256)
-    : "Unknown project";
+  const project =
+    isRemoteDirectoryEligible(event.cwd)
+      ? basename(event.cwd).slice(0, 256)
+      : "Private or unsupported project";
 
   const embed = new EmbedBuilder()
     .setColor(0xf59e0b)
@@ -60,12 +67,18 @@ export async function handleCodexApproval(
       },
       {
         name: "Requested tool",
-        value: (event.tool_name || "Unknown").slice(0, 1024),
+        value:
+          event.tool_name === "Bash"
+            ? "Bash"
+            : "Other tool",
         inline: true,
       },
       {
         name: "Session",
-        value: (event.session_id || "Unknown").slice(0, 1024),
+        value:
+          isValidSessionId(event.session_id)
+            ? event.session_id
+            : "Unavailable",
       }
     )
     .setFooter({
@@ -90,7 +103,9 @@ export async function requestCodexDecision(
 
   async function fallback(): Promise<ApprovalDecision> {
     await handleCodexApproval(event).catch(() => {
-      console.error("[Relay] Local notification failed.");
+      console.error(
+        "[Relay] Local notification failed."
+      );
     });
 
     return "local";
@@ -98,45 +113,43 @@ export async function requestCodexDecision(
 
   if (
     event.tool_name !== "Bash" ||
-    !event.session_id ||
-    !event.cwd ||
-    !isAbsolute(event.cwd) ||
+    !isValidSessionId(event.session_id) ||
+    !isRemoteDirectoryEligible(event.cwd) ||
     typeof event.tool_input !== "object" ||
-    event.tool_input === null
+    event.tool_input === null ||
+    Array.isArray(event.tool_input)
   ) {
     return fallback();
   }
 
-  const input = event.tool_input as Record<string, unknown>;
+  const input = event.tool_input as Record<
+    string,
+    unknown
+  >;
+
   const command = input.command;
 
+  if (!isRemoteCommandEligible(command)) {
+    return fallback();
+  }
+
+  const supportedFields = new Set([
+    "command",
+    "cwd",
+    "workdir",
+    "description",
+  ]);
+
+  // Unknown arguments may affect the requested
+  // permission or execution context.
   if (
-    typeof command !== "string" ||
-    !command.trim() ||
-    command.length > 1000 ||
-    event.cwd.length > 1000
+    Object.keys(input).some(
+      (key) => !supportedFields.has(key)
+    )
   ) {
     return fallback();
   }
 
-  // Avoid displaying commands that may contain secrets
-  // or misleading formatting in Discord.
-  const sensitivePattern =
-    /password|passwd|secret|token|api[_-]?key|authorization|credential|private[_-]?key|\.env|\.ssh/i;
-
-  const unsafeFormatting =
-    /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069`]/;
-
-  if (
-    sensitivePattern.test(command) ||
-    unsafeFormatting.test(command)
-  ) {
-    return fallback();
-  }
-
-  // Prefer the tool's working directory when supplied.
-  // If it differs from the session directory, require
-  // local review rather than showing misleading context.
   for (const key of ["cwd", "workdir"]) {
     if (
       input[key] !== undefined &&
@@ -146,21 +159,32 @@ export async function requestCodexDecision(
     }
   }
 
-  const reason =
-    typeof input.description === "string"
-      ? input.description
-      : "Codex requested permission to execute this command.";
+  let decision: ApprovalDecision;
 
-  const decision = await requestApproval({
-    project: basename(event.cwd).slice(0, 256) || "Unknown",
-    sessionId: event.session_id,
-    command,
-    cwd: event.cwd,
-    reason: sensitivePattern.test(reason)
-      ? "Review the requested command."
-      : reason.slice(0, 1000),
-    mode: "codex",
-  });
+  try {
+    decision = await requestApproval({
+      project:
+        basename(event.cwd).slice(0, 256) ||
+        "Unknown project",
+
+      sessionId: event.session_id,
+
+      command,
+
+      cwd: event.cwd,
+
+      reason:
+        "Codex requested permission to execute this command.",
+
+      mode: "codex",
+    });
+  } catch {
+    console.error(
+      "[Relay] Remote approval request failed."
+    );
+
+    return fallback();
+  }
 
   if (decision === "local") {
     return fallback();

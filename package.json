@@ -10,7 +10,8 @@
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "register": "tsx src/register-commands.ts",
-    "test:approval": "tsx src/scripts/approval-ipc-test.ts"
+    "test:approval": "tsx src/scripts/approval-ipc-test.ts",
+    "test:security": "tsx --test src/tests/*.test.ts"
   },
   "keywords": [],
   "author": "",

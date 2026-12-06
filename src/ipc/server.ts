@@ -27,6 +27,10 @@ import {
   recoverStaleSocket,
 } from "./runtime.js";
 
+import {
+  formatApprovalCode,
+} from "../security/approval-policy.js";
+
 export { socketPath };
 
 let server: Server | undefined;
@@ -199,11 +203,11 @@ async function processRequest(
     .addFields(
       {
         name: "Project",
-        value: request.project,
+        value: formatApprovalCode(request.project),
       },
       {
         name: "Requested command",
-        value: request.command,
+        value: formatApprovalCode(request.command),
       }
     )
     .setFooter({
@@ -214,7 +218,7 @@ async function processRequest(
   if (request.cwd) {
     embed.addFields({
       name: "Working directory",
-      value: request.cwd,
+      value: formatApprovalCode(request.cwd),
     });
   }
 

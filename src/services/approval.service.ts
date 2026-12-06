@@ -15,9 +15,9 @@ export interface ApprovalRequest {
 }
 
 export interface PendingApproval extends ApprovalRequest {
-  id: string;
-  createdAt: number;
-  expiresAt: number;
+  readonly id: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
 }
 
 interface ApprovalEntry {
@@ -32,23 +32,26 @@ class ApprovalService {
     new Map<string, ApprovalEntry>();
 
   private readonly timeout = 5 * 60 * 1000;
+  private readonly maximumPending = 50;
 
   create(input: ApprovalRequest): {
     request: PendingApproval;
     decision: Promise<ApprovalDecision>;
   } {
-    if (this.pending.size >= 50) {
+    this.removeExpired();
+
+    if (this.pending.size >= this.maximumPending) {
       throw new Error("Too many pending approvals.");
     }
 
     const createdAt = Date.now();
 
-    const request: PendingApproval = {
+    const request: PendingApproval = Object.freeze({
       ...input,
       id: randomUUID(),
       createdAt,
       expiresAt: createdAt + this.timeout,
-    };
+    });
 
     const decision = new Promise<ApprovalDecision>(
       (resolve) => {
@@ -68,17 +71,26 @@ class ApprovalService {
   }
 
   get(id: string): PendingApproval | undefined {
-    return this.pending.get(id)?.request;
+    const entry = this.getActiveEntry(id);
+
+    return entry?.request;
   }
 
   bindMessage(id: string, messageId: string): boolean {
-    const entry = this.pending.get(id);
+    const entry = this.getActiveEntry(id);
 
-    if (!entry) {
+    if (!entry || !messageId) {
       return false;
     }
 
+    // A request must not be associated with
+    // a different Discord message after binding.
+    if (entry.messageId !== undefined) {
+      return entry.messageId === messageId;
+    }
+
     entry.messageId = messageId;
+
     return true;
   }
 
@@ -87,14 +99,21 @@ class ApprovalService {
     decision: ApprovalDecision,
     messageId: string
   ): boolean {
-    const entry = this.pending.get(id);
-
-    if (!entry || entry.messageId !== messageId) {
+    if (
+      decision !== "allow" &&
+      decision !== "deny" &&
+      decision !== "local"
+    ) {
       return false;
     }
 
-    if (Date.now() >= entry.request.expiresAt) {
-      this.cancel(id);
+    const entry = this.getActiveEntry(id);
+
+    if (
+      !entry ||
+      !entry.messageId ||
+      entry.messageId !== messageId
+    ) {
       return false;
     }
 
@@ -111,6 +130,30 @@ class ApprovalService {
     }
   }
 
+  private getActiveEntry(
+    id: string
+  ): ApprovalEntry | undefined {
+    const entry = this.pending.get(id);
+
+    if (!entry) {
+      return undefined;
+    }
+
+    if (Date.now() >= entry.request.expiresAt) {
+      this.cancel(id);
+
+      return undefined;
+    }
+
+    return entry;
+  }
+
+  private removeExpired(): void {
+    for (const id of this.pending.keys()) {
+      this.getActiveEntry(id);
+    }
+  }
+
   private finish(
     id: string,
     decision: ApprovalDecision
@@ -121,8 +164,12 @@ class ApprovalService {
       return false;
     }
 
+    // Remove the request before resolving the
+    // promise to prevent duplicate decisions.
     this.pending.delete(id);
+
     clearTimeout(entry.timer);
+
     entry.resolve(decision);
 
     return true;
