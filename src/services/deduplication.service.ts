@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 
 import {
@@ -8,28 +8,15 @@ import {
   readdir,
   stat,
   unlink,
-  appendFile,
+  lstat,
+  chmod,
 } from "node:fs/promises";
 
-const runtimeDirectory = join(
-  homedir(),
-  ".discord",
-  "relay",
-  "run"
-);
+import { paths } from "../config/paths.js";
+import { limits } from "../config/constants.js";
+import { createLogger } from "../utils/logger.js";
 
-const notificationDirectory = join(
-  runtimeDirectory,
-  "notifications"
-);
-
-const logPath = join(
-  runtimeDirectory,
-  "notifications.log"
-);
-
-const retentionPeriod =
-  7 * 24 * 60 * 60 * 1000;
+const logger = createLogger("deduplication");
 
 function isFileError(
   error: unknown,
@@ -44,10 +31,28 @@ function isFileError(
 }
 
 async function prepareDirectory(): Promise<void> {
-  await mkdir(notificationDirectory, {
-    recursive: true,
-    mode: 0o700,
-  });
+  for (const directory of [
+    paths.runtime,
+    paths.notificationRecords,
+  ]) {
+    await mkdir(directory, {
+      recursive: true,
+      mode: 0o700,
+    });
+
+    const information = await lstat(directory);
+
+    if (
+      !information.isDirectory() ||
+      information.uid !== process.getuid?.()
+    ) {
+      throw new Error(
+        "Unsafe notification runtime directory."
+      );
+    }
+
+    await chmod(directory, 0o700);
+  }
 }
 
 function getRecordPath(key: string): string {
@@ -56,9 +61,51 @@ function getRecordPath(key: string): string {
     .digest("hex");
 
   return join(
-    notificationDirectory,
+    paths.notificationRecords,
     `${hash}.lock`
   );
+}
+
+function appendBoundedLog(
+  entry: string
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const script = join(
+      paths.root,
+      "scripts",
+      "append-notification-log.sh"
+    );
+
+    const child = spawn(
+      "/bin/bash",
+      [
+        script,
+        paths.notificationLog,
+        String(
+          limits.notificationLogMaximumBytes
+        ),
+      ],
+      {
+        stdio: ["pipe", "ignore", "ignore"],
+      }
+    );
+
+    child.once("error", reject);
+
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(
+          new Error("Log writer failed.")
+        );
+      }
+    });
+
+    child.stdin.on("error", reject);
+
+    child.stdin.end(entry + "\n");
+  });
 }
 
 export async function logNotification(
@@ -74,14 +121,10 @@ export async function logNotification(
       ...details,
     });
 
-    await appendFile(
-      logPath,
-      entry + "\n",
-      { mode: 0o600 }
-    );
+    await appendBoundedLog(entry);
   } catch {
-    console.error(
-      "[Relay] Failed to write notification log."
+    logger.warn(
+      "Failed to write notification log."
     );
   }
 }
@@ -91,11 +134,9 @@ export async function claimNotification(
 ): Promise<boolean> {
   await prepareDirectory();
 
-  const recordPath = getRecordPath(key);
-
   try {
     const file = await open(
-      recordPath,
+      getRecordPath(key),
       "wx",
       0o600
     );
@@ -128,11 +169,12 @@ export async function cleanupNotifications(): Promise<void> {
   await prepareDirectory();
 
   const entries = await readdir(
-    notificationDirectory,
+    paths.notificationRecords,
     { withFileTypes: true }
   );
 
-  const cutoff = Date.now() - retentionPeriod;
+  const cutoff =
+    Date.now() - limits.notificationRetention;
 
   for (const entry of entries) {
     if (
@@ -143,7 +185,7 @@ export async function cleanupNotifications(): Promise<void> {
     }
 
     const path = join(
-      notificationDirectory,
+      paths.notificationRecords,
       entry.name
     );
 
@@ -155,8 +197,8 @@ export async function cleanupNotifications(): Promise<void> {
       }
     } catch (error) {
       if (!isFileError(error, "ENOENT")) {
-        console.error(
-          "[Relay] Failed to clean notification record."
+        logger.warn(
+          "Failed to clean notification record."
         );
       }
     }
