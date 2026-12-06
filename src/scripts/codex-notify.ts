@@ -3,6 +3,56 @@ import {
   type CodexNotification,
 } from "../agents/codex/notification.js";
 
+function isCodexNotification(
+  value: unknown
+): value is CodexNotification {
+  if (
+    typeof value !== "object" ||
+    value === null
+  ) {
+    return false;
+  }
+
+  const event = value as Record<
+    string,
+    unknown
+  >;
+
+  if (typeof event.type !== "string") {
+    return false;
+  }
+
+  const optionalStringFields = [
+    "cwd",
+    "thread-id",
+    "turn-id",
+    "last-assistant-message",
+  ];
+
+  for (const field of optionalStringFields) {
+    if (
+      event[field] !== undefined &&
+      typeof event[field] !== "string"
+    ) {
+      return false;
+    }
+  }
+
+  if (
+    event["input-messages"] !== undefined &&
+    (
+      !Array.isArray(event["input-messages"]) ||
+      !event["input-messages"].every(
+        (message) => typeof message === "string"
+      )
+    )
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 async function main(): Promise<void> {
   const rawEvent = process.argv[2];
 
@@ -14,22 +64,13 @@ async function main(): Promise<void> {
 
   const event: unknown = JSON.parse(rawEvent);
 
-  if (
-    typeof event !== "object" ||
-    event === null ||
-    !("type" in event) ||
-    typeof event.type !== "string" ||
-    ("cwd" in event &&
-      typeof event.cwd !== "string")
-  ) {
+  if (!isCodexNotification(event)) {
     throw new Error(
       "Invalid Codex notification payload."
     );
   }
 
-  await handleCodexNotification(
-    event as CodexNotification
-  );
+  await handleCodexNotification(event);
 }
 
 main().catch((error) => {
